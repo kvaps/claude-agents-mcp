@@ -82,9 +82,20 @@ func TestTrustProjectFollowsTheRepositoryRoot(t *testing.T) {
 	git(t, repo, "init", "-q")
 	git(t, repo, "commit", "-q", "--allow-empty", "-m", "init")
 	git(t, repo, "worktree", "add", "-q", filepath.Join(dir, "linked"))
+	git(t, repo, "worktree", "add", "-q", filepath.Join(repo, ".claude", "worktrees", "inner"))
 	git(t, bare, "init", "-q", "--bare")
 	git(t, repo, "push", "-q", bare, "HEAD:refs/heads/main")
 	git(t, bare, "worktree", "add", "-q", filepath.Join(bare, "trees", "main"), "main")
+	git(t, bare, "worktree", "add", "-q", "-b", "side", filepath.Join(dir, "beside"), "main")
+	// Bare clones kept as <dir>/.git and as <dir>/.bare (with a .git file
+	// pointing at it) are keyed on the repository as before.
+	dotgit := filepath.Join(dir, "dotgit")
+	git(t, dir, "clone", "-q", "--bare", bare, filepath.Join(dotgit, ".git"))
+	git(t, filepath.Join(dotgit, ".git"), "worktree", "add", "-q", filepath.Join(dotgit, "main"), "main")
+	dotbare := filepath.Join(dir, "dotbare")
+	git(t, dir, "clone", "-q", "--bare", bare, filepath.Join(dotbare, ".bare"))
+	writeFile(t, filepath.Join(dotbare, ".git"), "gitdir: ./.bare\n")
+	git(t, dotbare, "worktree", "add", "-q", filepath.Join(dotbare, "main"), "main")
 	if err := os.Symlink(filepath.Join(repo, "sub"), filepath.Join(dir, "link")); err != nil {
 		t.Fatal(err)
 	}
@@ -93,23 +104,31 @@ func TestTrustProjectFollowsTheRepositoryRoot(t *testing.T) {
 	other := filepath.Join(dir, "module")
 	writeFile(t, filepath.Join(other, ".git"), "gitdir: "+filepath.Join(repo, ".git", "modules", "x")+"\n")
 
-	for _, tc := range []struct{ cwd, want string }{
-		{plain, plain},
-		{filepath.Join(repo, "sub", "deeper"), repo},
-		{filepath.Join(dir, "linked"), repo},
-		{filepath.Join(bare, "trees", "main"), bare},
-		{filepath.Join(dir, "link"), repo},
-		{other, other},
+	for _, tc := range []struct {
+		cwd, want string
+		worktrees bool
+	}{
+		{plain, plain, false},
+		{filepath.Join(repo, "sub", "deeper"), repo, false},
+		{filepath.Join(dir, "linked"), repo, false},
+		{filepath.Join(repo, ".claude", "worktrees", "inner"), repo, false},
+		{bare, bare, false},
+		{filepath.Join(bare, "trees", "main"), bare, true},
+		{filepath.Join(dir, "beside"), bare, true},
+		{filepath.Join(dotgit, "main"), dotgit, false},
+		{filepath.Join(dotbare, "main"), filepath.Join(dotbare, ".bare"), false},
+		{filepath.Join(dir, "link"), repo, false},
+		{other, other, false},
 	} {
-		got, err := trustProject(tc.cwd)
+		got, worktrees, err := trustProject(tc.cwd)
 		if err != nil {
 			t.Fatalf("%s: %v", tc.cwd, err)
 		}
-		if got != tc.want {
-			t.Errorf("trustProject(%s) = %s, want %s", tc.cwd, got, tc.want)
+		if got != tc.want || worktrees != tc.worktrees {
+			t.Errorf("trustProject(%s) = %s, %v; want %s, %v", tc.cwd, got, worktrees, tc.want, tc.worktrees)
 		}
 	}
-	if _, err := trustProject("relative/path"); err == nil {
+	if _, _, err := trustProject("relative/path"); err == nil {
 		t.Error("a relative cwd was accepted")
 	}
 }
@@ -169,6 +188,88 @@ func TestPreTrustStaysInsideTheTrustRoots(t *testing.T) {
 	mustTrusted(t, config, inside, true)
 	if res, err = PreTrust(inside); err != nil || !res.Already {
 		t.Fatalf("second PreTrust = %+v, %v; want already trusted", res, err)
+	}
+}
+
+// TestPreTrustRecordsTheWorktreesKey: a worktree of a bare clone gets the
+// "worktrees:<repository>" entry Claude Code 2.1.337+ checks, alongside the
+// repository's own entry older releases check; other folders get one entry.
+func TestPreTrustRecordsTheWorktreesKey(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	dir, config := sandbox(t)
+	root := filepath.Join(dir, "dev")
+	bare := filepath.Join(root, "owner", "repo")
+	normal := filepath.Join(root, "owner", "normal")
+	folder := filepath.Join(root, "notes")
+	for _, d := range []string{bare, normal, folder} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git(t, normal, "init", "-q")
+	git(t, normal, "commit", "-q", "--allow-empty", "-m", "init")
+	git(t, normal, "worktree", "add", "-q", filepath.Join(normal, ".claude", "worktrees", "fix"))
+	git(t, bare, "init", "-q", "--bare")
+	git(t, normal, "push", "-q", bare, "HEAD:refs/heads/main")
+	wt := filepath.Join(bare, ".claude", "worktrees", "main")
+	git(t, bare, "worktree", "add", "-q", wt, "main")
+	// A bare repository outside the roots, with a worktree inside one.
+	outside := filepath.Join(dir, "elsewhere", "repo")
+	git(t, dir, "clone", "-q", "--bare", bare, outside)
+	git(t, outside, "worktree", "add", "-q", "-b", "stray", filepath.Join(root, "stray"), "main")
+	t.Setenv(envTrustRoots, root)
+
+	// Entries the CLI keeps, including the repository's from a pre-2.1.337
+	// trust, survive and keep their order.
+	writeFile(t, config, `{"userID":"u1","projects":{"/other":{"lastCost":2},"`+bare+`":{"hasTrustDialogAccepted":true,"lastCost":1}},"numStartups":7}`)
+	res, err := PreTrust(wt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Project != bare || res.Already || len(res.Keys) != 2 || res.Keys[1] != "worktrees:"+bare {
+		t.Fatalf("PreTrust(%s) = %+v", wt, res)
+	}
+	mustTrusted(t, config, "worktrees:"+bare, true)
+	b, _ := os.ReadFile(config)
+	var cfg struct {
+		UserID      string                    `json:"userID"`
+		NumStartups int                       `json:"numStartups"`
+		Projects    map[string]map[string]any `json:"projects"`
+	}
+	if err := json.Unmarshal(b, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.UserID != "u1" || cfg.NumStartups != 7 || cfg.Projects["/other"]["lastCost"] != 2.0 || cfg.Projects[bare]["lastCost"] != 1.0 || cfg.Projects[bare]["hasTrustDialogAccepted"] != true {
+		t.Fatalf("other entries changed:\n%s", b)
+	}
+	if o, p, w := strings.Index(string(b), `"/other"`), strings.Index(string(b), `"`+bare+`"`), strings.Index(string(b), `"worktrees:`); o > p || p > w {
+		t.Fatalf("entries reordered:\n%s", b)
+	}
+	if res, err := PreTrust(wt); err != nil || !res.Already {
+		t.Fatalf("second PreTrust = %+v, %v; want already trusted", res, err)
+	}
+
+	for _, cwd := range []string{filepath.Join(normal, ".claude", "worktrees", "fix"), folder} {
+		res, err := PreTrust(cwd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Keys) != 1 || strings.HasPrefix(res.Keys[0], "worktrees:") {
+			t.Fatalf("PreTrust(%s) = %+v, want only the plain entry", cwd, res)
+		}
+		mustTrusted(t, config, res.Keys[0], true)
+		mustTrusted(t, config, "worktrees:"+res.Project, false)
+	}
+	mustTrusted(t, config, normal, true)
+
+	before, _ := os.ReadFile(config)
+	if res, err := PreTrust(filepath.Join(root, "stray")); err == nil || !strings.Contains(err.Error(), "not inside") {
+		t.Fatalf("PreTrust of a worktree whose repository is outside the roots = %+v, %v", res, err)
+	}
+	if after, _ := os.ReadFile(config); string(after) != string(before) {
+		t.Fatalf("a refused PreTrust wrote the config:\n%s", after)
 	}
 }
 
@@ -238,6 +339,19 @@ func TestWithTrustChangesOnlyTheTrustField(t *testing.T) {
 
 	if _, changed, _ := withTrust([]byte(`{"projects":{"/b":{"hasTrustDialogAccepted":true}}}`), "/b"); changed {
 		t.Fatal("already-trusted project reported as changed")
+	}
+	in = `{"projects":{"/b":{"hasTrustDialogAccepted":true}}}`
+	out, changed, err = withTrust([]byte(in), "/b", "worktrees:/b")
+	if err != nil || !changed {
+		t.Fatalf("changed=%v err=%v", changed, err)
+	}
+	if !strings.Contains(string(out), `"worktrees:/b": {`) || !strings.Contains(string(out), `"/b": {
+      "hasTrustDialogAccepted": true
+    }`) {
+		t.Fatalf("second key not added next to the first:\n%s", out)
+	}
+	if again, changed, _ := withTrust(out, "/b", "worktrees:/b"); changed || string(again) != string(out) {
+		t.Fatal("both keys trusted, yet reported as changed")
 	}
 	for _, bad := range []string{``, `[]`, `{"projects": []}`, `{"a":1} {"b":2}`} {
 		if _, _, err := withTrust([]byte(bad), "/a"); err == nil {
