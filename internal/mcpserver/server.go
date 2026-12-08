@@ -62,25 +62,16 @@ func New(version string, a *agents.Client) *server.MCPServer {
 		mcp.WithBoolean("dangerous", mcp.Description("pass --dangerously-skip-permissions")),
 		mcp.WithString("prompt", mcp.Description("task to deliver and submit once the session is up (may be long/multi-line)")),
 		mcp.WithBoolean("goal", mcp.Description("submit the prompt as a /goal command")),
-		mcp.WithBoolean("trust_workspace", mcp.Description("before launching, record Claude Code's workspace trust for cwd's project (its repository root, or cwd outside a repository), as accepting the trust dialog there would. Only allowed when that project lies inside a folder the server's operator listed in CLAUDE_AGENTS_TRUST_ROOTS; refused otherwise. Trusting a folder lets its project settings, hooks and MCP servers load.")),
+		mcp.WithBoolean("trust_workspace", mcp.Description("before launching, record Claude Code's workspace trust for cwd's project"+trustWorkspaceDesc)),
 	), func(_ context.Context, r mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		cwd := r.GetString("cwd", "")
-		trusted := ""
-		if r.GetBool("trust_workspace", false) {
-			res, err := agents.PreTrust(cwd)
-			if err != nil {
-				return mcp.NewToolResultError(err.Error()), nil
-			}
-			if !res.Already {
-				trusted = "\ntrusted workspace " + res.Project
-			}
+		trusted, err := trustIfAsked(r, cwd)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
 		}
 		out, err := agents.Create(cwd, r.GetString("name", ""), r.GetString("model", ""), r.GetBool("dangerous", false))
 		if err != nil {
-			if strings.Contains(err.Error(), "Workspace not trusted") {
-				return mcp.NewToolResultError(err.Error() + "\n\ntrust_workspace=true records the trust instead, if the server's operator allows it for this folder (CLAUDE_AGENTS_TRUST_ROOTS)."), nil
-			}
-			return mcp.NewToolResultError(err.Error()), nil
+			return mcp.NewToolResultError(err.Error() + trustHint(err)), nil
 		}
 		prompt := r.GetString("prompt", "")
 		if strings.TrimSpace(prompt) == "" {
@@ -108,6 +99,7 @@ func New(version string, a *agents.Client) *server.MCPServer {
 		mcp.WithString("model", mcp.Description("model to resume on: an alias (sonnet, opus, haiku) or a full model id; overrides the session's original model, omit to keep it")),
 		mcp.WithBoolean("dangerous", mcp.Description("pass --dangerously-skip-permissions")),
 		mcp.WithString("on_resume_dialog", mcp.Description(onResumeDialogDesc)),
+		mcp.WithBoolean("trust_workspace", mcp.Description("before resuming, record Claude Code's workspace trust for the project of the session's working directory"+trustWorkspaceDesc)),
 	), func(_ context.Context, r mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		dialog, derr := resumeDialogChoice(r)
 		if derr != nil {
@@ -126,6 +118,10 @@ func New(version string, a *agents.Client) *server.MCPServer {
 		}
 		if sess.Live {
 			return mcp.NewToolResultText(fmt.Sprintf("session %s is already live (state=%s); not resuming to avoid a duplicate worker — use submit_prompt to (re)seed it", sess.Short, sess.State)), nil
+		}
+		trusted, terr := trustIfAsked(r, sessionCwd(sess))
+		if terr != nil {
+			return mcp.NewToolResultError(terr.Error()), nil
 		}
 
 		// Preferred path: resume in place by the session's short (daemon dispatch,
@@ -148,12 +144,12 @@ func New(version string, a *agents.Client) *server.MCPServer {
 			return mcp.NewToolResultError(fmt.Sprintf("no session matching %q", ref)), nil
 		}
 		if err != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("resume failed: %v. The session's transcript is intact on disk — drive it from the agents view or start a fresh session", err)), nil
+			return mcp.NewToolResultError(fmt.Sprintf("resume failed: %v. The session's transcript is intact on disk — drive it from the agents view or start a fresh session%s", err, trustHint(err))), nil
 		}
 
 		short := out.Short
 		if err := a.WaitInteractive(short, 20*time.Second); err != nil {
-			return mcp.NewToolResultText(fmt.Sprintf("resumed %s (live, state=%s) but it never settled at a prompt — read_screen and drive it manually", short, out.State)), nil
+			return mcp.NewToolResultText(fmt.Sprintf("resumed %s (live, state=%s) but it never settled at a prompt — read_screen and drive it manually%s", short, out.State, trusted)), nil
 		}
 		// Settle the CLI's resume dialog before anything else: while it is up it
 		// owns the keyboard, so a prompt typed underneath it goes nowhere and a
@@ -164,13 +160,13 @@ func New(version string, a *agents.Client) *server.MCPServer {
 		}
 		prompt := r.GetString("prompt", "")
 		if strings.TrimSpace(prompt) == "" {
-			return mcp.NewToolResultText(fmt.Sprintf("resumed %s (live, state=%s); %s", short, out.State, dnote)), nil
+			return mcp.NewToolResultText(fmt.Sprintf("resumed %s (live, state=%s); %s%s", short, out.State, dnote, trusted)), nil
 		}
 		how, err := a.SubmitPrompt(short, prompt, r.GetBool("goal", false))
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("resumed %s; %sbut %v", short, dnote, err)), nil
 		}
-		return mcp.NewToolResultText(fmt.Sprintf("resumed %s; %sstarted the task — %s", short, dnote, how)), nil
+		return mcp.NewToolResultText(fmt.Sprintf("resumed %s; %sstarted the task — %s%s", short, dnote, how, trusted)), nil
 	})
 
 	s.AddTool(mcp.NewTool("fork_session",
@@ -182,6 +178,7 @@ func New(version string, a *agents.Client) *server.MCPServer {
 		mcp.WithBoolean("goal", mcp.Description("submit the prompt as a /goal command")),
 		mcp.WithBoolean("dangerous", mcp.Description("pass --dangerously-skip-permissions")),
 		mcp.WithString("on_resume_dialog", mcp.Description(onResumeDialogDesc)),
+		mcp.WithBoolean("trust_workspace", mcp.Description("before forking, record Claude Code's workspace trust for the project of the source session's working directory"+trustWorkspaceDesc)),
 	), func(_ context.Context, r mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		dialog, derr := resumeDialogChoice(r)
 		if derr != nil {
@@ -194,13 +191,17 @@ func New(version string, a *agents.Client) *server.MCPServer {
 		if sess.SessionID == "" {
 			return mcp.NewToolResultError("source session has no session id on disk; cannot fork"), nil
 		}
+		trusted, err := trustIfAsked(r, sess.Cwd)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
 		out, err := a.ForkSession(sess.SessionID, sess.Cwd, r.GetString("name", ""), r.GetString("model", ""), r.GetBool("dangerous", false))
 		if err != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("fork failed: %v. The source session %s is intact", err, sess.Short)), nil
+			return mcp.NewToolResultError(fmt.Sprintf("fork failed: %v. The source session %s is intact%s", err, sess.Short, trustHint(err))), nil
 		}
 		short := out.Short
 		if err := a.WaitInteractive(short, 20*time.Second); err != nil {
-			return mcp.NewToolResultText(fmt.Sprintf("forked %s -> %s (live, state=%s) but it never settled at a prompt — read_screen and drive it manually", sess.Short, short, out.State)), nil
+			return mcp.NewToolResultText(fmt.Sprintf("forked %s -> %s (live, state=%s) but it never settled at a prompt — read_screen and drive it manually%s", sess.Short, short, out.State, trusted)), nil
 		}
 		// A fork replays the source's history, so it can come up on the same
 		// resume dialog a plain resume does.
@@ -210,13 +211,13 @@ func New(version string, a *agents.Client) *server.MCPServer {
 		}
 		prompt := r.GetString("prompt", "")
 		if strings.TrimSpace(prompt) == "" {
-			return mcp.NewToolResultText(fmt.Sprintf("forked %s -> %s (live, state=%s, session id %s); carries the source's full history; %s", sess.Short, short, out.State, out.SessionID, dnote)), nil
+			return mcp.NewToolResultText(fmt.Sprintf("forked %s -> %s (live, state=%s, session id %s); carries the source's full history; %s%s", sess.Short, short, out.State, out.SessionID, dnote, trusted)), nil
 		}
 		how, err := a.SubmitPrompt(short, prompt, r.GetBool("goal", false))
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("forked %s -> %s; %sbut %v", sess.Short, short, dnote, err)), nil
 		}
-		return mcp.NewToolResultText(fmt.Sprintf("forked %s -> %s; %sstarted the task — %s", sess.Short, short, dnote, how)), nil
+		return mcp.NewToolResultText(fmt.Sprintf("forked %s -> %s; %sstarted the task — %s%s", sess.Short, short, dnote, how, trusted)), nil
 	})
 
 	s.AddTool(mcp.NewTool("submit_prompt",
@@ -617,6 +618,45 @@ const deliveryOutcomesDesc = " The result says what the delivery rests on. " +
 
 // onResumeDialogDesc documents the on_resume_dialog parameter, shared by every
 // tool that can trigger a resume.
+// trustWorkspaceDesc completes each tool's trust_workspace description.
+const trustWorkspaceDesc = " (its repository root, or the directory itself outside a repository; for a worktree of a bare clone, also the `worktrees:<repository>` entry that Claude Code 2.1.337 and later check), as accepting the trust dialog there would. Only allowed when that project lies inside a folder the server's operator listed in CLAUDE_AGENTS_TRUST_ROOTS; refused otherwise. Trusting a folder lets its project settings, hooks and MCP servers load."
+
+// trustIfAsked records workspace trust for cwd when the call sets
+// trust_workspace, and returns a line for the result naming what it wrote.
+func trustIfAsked(r mcp.CallToolRequest, cwd string) (string, error) {
+	if !r.GetBool("trust_workspace", false) {
+		return "", nil
+	}
+	if cwd == "" {
+		return "", errors.New("trust_workspace: the session's working directory is unknown")
+	}
+	res, err := agents.PreTrust(cwd)
+	if err != nil || res.Already {
+		return "", err
+	}
+	return "\ntrusted workspace " + strings.Join(res.Keys, " and "), nil
+}
+
+// trustHint points a launch the CLI refused for want of workspace trust at
+// trust_workspace.
+func trustHint(err error) string {
+	if msg := err.Error(); strings.Contains(msg, "Workspace not trusted") || strings.Contains(msg, "needs its own trust") {
+		return "\n\ntrust_workspace=true records the trust instead, if the server's operator allows it for this folder (CLAUDE_AGENTS_TRUST_ROOTS)."
+	}
+	return ""
+}
+
+// sessionCwd is the working directory a resume launches in: the one in the
+// session's job state, which an in-place resume uses, else the session's own.
+func sessionCwd(sess agents.Session) string {
+	if sess.Short != "" {
+		if js, err := agents.ReadJobState(sess.Short); err == nil && js.Cwd != "" {
+			return js.Cwd
+		}
+	}
+	return sess.Cwd
+}
+
 const onResumeDialogDesc = "what to do if the resumed session comes up on the CLI's resume dialog (\"Resume from summary\" / \"Resume full session as-is\"), which the CLI shows for a session that is old and large enough and which preselects the summary option: " +
 	"\"keep\" (default) answers \"Resume full session as-is\", keeping the full conversation; " +
 	"\"compact\" accepts the summary, which discards the conversation's detail; " +
