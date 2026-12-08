@@ -43,10 +43,18 @@ var trustProjectDefaults = []struct {
 	{"hasClaudeMdExternalIncludesWarningShown", `false`},
 }
 
+// worktreesKeyPrefix marks the projects entry Claude Code 2.1.337 and later
+// check for a linked worktree of a bare repository not named .bare:
+// "worktrees:<repository>", which its trust dialog writes as "trust every
+// worktree listed in" that repository. An entry for the repository itself no
+// longer counts for such a worktree.
+const worktreesKeyPrefix = "worktrees:"
+
 // TrustResult reports what PreTrust did.
 type TrustResult struct {
-	Project string // the directory whose trust Claude Code checks for cwd
-	Already bool   // trust was already recorded; nothing was written
+	Project string   // the directory whose trust Claude Code checks for cwd
+	Keys    []string // the projects entries recorded for it
+	Already bool     // trust was already recorded under every key; nothing was written
 }
 
 // TrustRoots returns the operator-configured trust roots from
@@ -92,7 +100,7 @@ func PreTrust(cwd string) (TrustResult, error) {
 	if len(roots) == 0 {
 		return TrustResult{}, fmt.Errorf("pre-trusting a workspace is disabled: the server's operator has not set %s", envTrustRoots)
 	}
-	project, err := trustProject(cwd)
+	project, worktrees, err := trustProject(cwd)
 	if err != nil {
 		return TrustResult{}, err
 	}
@@ -104,12 +112,16 @@ func PreTrust(cwd string) (TrustResult, error) {
 			return TrustResult{Project: project}, fmt.Errorf("refusing to trust the home directory %s", project)
 		}
 	}
+	keys := []string{project}
+	if worktrees {
+		keys = append(keys, worktreesKeyPrefix+project)
+	}
 	path, err := globalConfigPath()
 	if err != nil {
-		return TrustResult{Project: project}, err
+		return TrustResult{Project: project, Keys: keys}, err
 	}
-	already, err := markTrusted(path, project)
-	return TrustResult{Project: project, Already: already}, err
+	already, err := markTrusted(path, keys...)
+	return TrustResult{Project: project, Keys: keys, Already: already}, err
 }
 
 // insideAny reports whether p lies strictly below one of roots. A root itself
@@ -140,29 +152,31 @@ func globalConfigPath() (string, error) {
 // trustProject returns the directory Claude Code keys cwd's trust under: the
 // canonical root of the git repository cwd is in — the main checkout for a
 // linked worktree, the repository directory for a worktree of a bare clone —
-// or cwd itself outside a repository. Paths are resolved first, as the CLI
-// resolves them before it checks.
-func trustProject(cwd string) (string, error) {
+// or cwd itself outside a repository. worktrees reports that newer Claude Code
+// checks the "worktrees:" entry for that directory instead. Paths are resolved
+// first, as the CLI resolves them before it checks.
+func trustProject(cwd string) (project string, worktrees bool, err error) {
 	if !filepath.IsAbs(cwd) {
-		return "", fmt.Errorf("cwd %q is not an absolute path", cwd)
+		return "", false, fmt.Errorf("cwd %q is not an absolute path", cwd)
 	}
 	real, err := filepath.EvalSymlinks(cwd)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if fi, err := os.Stat(real); err != nil || !fi.IsDir() {
-		return "", fmt.Errorf("cwd %q is not a directory", cwd)
+		return "", false, fmt.Errorf("cwd %q is not a directory", cwd)
 	}
 	for dir := real; ; {
 		if fi, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
 			if fi.IsDir() {
-				return dir, nil
+				return dir, false, nil
 			}
-			return canonicalWorktreeRoot(dir), nil
+			project, worktrees := canonicalWorktreeRoot(dir)
+			return project, worktrees, nil
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
-			return real, nil
+			return real, false, nil
 		}
 		dir = parent
 	}
@@ -171,39 +185,41 @@ func trustProject(cwd string) (string, error) {
 // canonicalWorktreeRoot follows a `.git` file the way the CLI does: only a
 // linked worktree whose admin directory sits in <common>/worktrees and points
 // back at this checkout resolves to its repository; anything else (a
-// submodule, a hand-written gitdir) is its own root.
-func canonicalWorktreeRoot(root string) string {
+// submodule, a hand-written gitdir) is its own root. worktrees is true for a
+// bare repository whose directory is not named .bare: the CLI keys those
+// worktrees' trust as "worktrees:<repository>".
+func canonicalWorktreeRoot(root string) (project string, worktrees bool) {
 	b, err := os.ReadFile(filepath.Join(root, ".git"))
 	if err != nil {
-		return root
+		return root, false
 	}
 	line := strings.TrimSpace(string(b))
 	if !strings.HasPrefix(line, "gitdir:") {
-		return root
+		return root, false
 	}
 	admin := resolveFrom(root, strings.TrimSpace(strings.TrimPrefix(line, "gitdir:")))
 	common, err := os.ReadFile(filepath.Join(admin, "commondir"))
 	if err != nil {
-		return root
+		return root, false
 	}
 	commonDir := resolveFrom(admin, strings.TrimSpace(string(common)))
 	if filepath.Dir(admin) != filepath.Join(commonDir, "worktrees") {
-		return root
+		return root, false
 	}
 	back, err := os.ReadFile(filepath.Join(admin, "gitdir"))
 	if err != nil {
-		return root
+		return root, false
 	}
 	if !samePath(resolveFrom(admin, strings.TrimSpace(string(back))), filepath.Join(root, ".git")) {
-		return root
+		return root, false
 	}
 	if filepath.Base(commonDir) != ".git" {
 		if _, err := os.Stat(filepath.Join(commonDir, ".git")); err == nil {
-			return root
+			return root, false
 		}
-		return commonDir // a bare repository
+		return commonDir, filepath.Base(commonDir) != ".bare" // a bare repository
 	}
-	return filepath.Dir(commonDir)
+	return filepath.Dir(commonDir), false
 }
 
 func resolveFrom(base, p string) string {
@@ -222,17 +238,18 @@ func samePath(a, b string) bool {
 	return errA == nil && errB == nil && ra == rb
 }
 
-// markTrusted sets projects[project].hasTrustDialogAccepted in Claude Code's
-// global config, which every running Claude process rewrites too. It takes the
-// same "<file>.lock" directory lock the CLI takes for its own read-modify-write,
-// re-reads the file under it, changes that one field, and replaces the file by
-// rename, so other keys and other writers' edits made under the lock survive.
-// A write that cannot be confirmed afterwards is retried. Returns true when
-// trust was already recorded and nothing was written.
-func markTrusted(path, project string) (bool, error) {
+// markTrusted sets projects[key].hasTrustDialogAccepted for every key in
+// Claude Code's global config, which every running Claude process rewrites
+// too. It takes the same "<file>.lock" directory lock the CLI takes for its own
+// read-modify-write, re-reads the file under it, changes those fields, and
+// replaces the file by rename, so other keys and other writers' edits made
+// under the lock survive. A write that cannot be confirmed afterwards is
+// retried. Returns true when trust was already recorded under every key and
+// nothing was written.
+func markTrusted(path string, keys ...string) (bool, error) {
 	var lastErr error
 	for attempt := range 5 {
-		already, err := markTrustedOnce(path, project)
+		already, err := markTrustedOnce(path, keys)
 		if err != nil {
 			if errors.Is(err, errConfigMissing) || errors.Is(err, errConfigLocked) {
 				return false, err
@@ -247,15 +264,24 @@ func markTrusted(path, project string) (bool, error) {
 		// Every writer that honours the lock re-reads under it and keeps
 		// projects it did not change. Confirm nothing that skipped the lock
 		// replaced the file from an older copy.
-		if ok, err := isTrusted(path, project); err == nil && ok {
+		if lastErr = confirmTrusted(path, keys); lastErr == nil {
 			return false, nil
-		} else if err != nil {
-			lastErr = err
-		} else {
-			lastErr = fmt.Errorf("trust for %s did not persist in %s", project, path)
 		}
 	}
-	return false, fmt.Errorf("could not record trust for %s: %w", project, lastErr)
+	return false, fmt.Errorf("could not record trust for %s: %w", strings.Join(keys, ", "), lastErr)
+}
+
+func confirmTrusted(path string, keys []string) error {
+	for _, key := range keys {
+		ok, err := isTrusted(path, key)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("trust for %s did not persist in %s", key, path)
+		}
+	}
+	return nil
 }
 
 var (
@@ -263,7 +289,7 @@ var (
 	errConfigLocked  = errors.New("claude code config is locked")
 )
 
-func markTrustedOnce(path, project string) (bool, error) {
+func markTrustedOnce(path string, keys []string) (bool, error) {
 	release, err := acquireLockWait(path, configLockWait)
 	if err != nil {
 		return false, fmt.Errorf("%w: %v", errConfigLocked, err)
@@ -286,7 +312,7 @@ func markTrustedOnce(path, project string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	out, changed, err := withTrust(data, project)
+	out, changed, err := withTrust(data, keys...)
 	if err != nil {
 		return false, fmt.Errorf("%s: %w", path, err)
 	}
@@ -344,10 +370,10 @@ func isTrusted(path, project string) (bool, error) {
 	return cfg.Projects[project].HasTrustDialogAccepted, nil
 }
 
-// withTrust returns data with projects[project].hasTrustDialogAccepted set to
-// true, every other key and value carried over in its original order. changed
-// is false when the field was already true.
-func withTrust(data []byte, project string) (out []byte, changed bool, err error) {
+// withTrust returns data with projects[key].hasTrustDialogAccepted set to true
+// for every key, every other key and value carried over in its original order.
+// changed is false when each field was already true.
+func withTrust(data []byte, keys ...string) (out []byte, changed bool, err error) {
 	top, err := parseObject(data)
 	if err != nil {
 		return nil, false, err
@@ -358,22 +384,15 @@ func withTrust(data []byte, project string) (out []byte, changed bool, err error
 			return nil, false, fmt.Errorf("projects: %w", err)
 		}
 	}
-	entry := &object{}
-	if raw, ok := projects.get(project); ok && string(raw) != "null" {
-		if entry, err = parseObject(raw); err != nil {
-			return nil, false, fmt.Errorf("projects[%q]: %w", project, err)
+	for _, key := range keys {
+		set, err := setTrust(projects, key)
+		if err != nil {
+			return nil, false, err
 		}
-		if v, _ := entry.get("hasTrustDialogAccepted"); string(v) == "true" {
-			return data, false, nil
-		}
-		entry.set("hasTrustDialogAccepted", json.RawMessage("true"))
-	} else {
-		for _, d := range trustProjectDefaults {
-			entry.set(d.key, json.RawMessage(d.val))
-		}
+		changed = changed || set
 	}
-	if err := projects.setObject(project, entry); err != nil {
-		return nil, false, err
+	if !changed {
+		return data, false, nil
 	}
 	if err := top.setObject("projects", projects); err != nil {
 		return nil, false, err
@@ -387,6 +406,27 @@ func withTrust(data []byte, project string) (out []byte, changed bool, err error
 		return nil, false, err
 	}
 	return buf.Bytes(), true, nil
+}
+
+// setTrust sets projects[key].hasTrustDialogAccepted, giving a project with no
+// entry the one the CLI writes. It reports whether anything changed.
+func setTrust(projects *object, key string) (bool, error) {
+	entry := &object{}
+	if raw, ok := projects.get(key); ok && string(raw) != "null" {
+		var err error
+		if entry, err = parseObject(raw); err != nil {
+			return false, fmt.Errorf("projects[%q]: %w", key, err)
+		}
+		if v, _ := entry.get("hasTrustDialogAccepted"); string(v) == "true" {
+			return false, nil
+		}
+		entry.set("hasTrustDialogAccepted", json.RawMessage("true"))
+	} else {
+		for _, d := range trustProjectDefaults {
+			entry.set(d.key, json.RawMessage(d.val))
+		}
+	}
+	return true, projects.setObject(key, entry)
 }
 
 // object is a JSON object that keeps its keys in document order and its

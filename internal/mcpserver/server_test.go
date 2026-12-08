@@ -3,6 +3,8 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -265,5 +267,41 @@ func TestCreateSessionTrustNeedsTheOperator(t *testing.T) {
 	raw, isErr = call("create_session", map[string]any{"cwd": dir, "trust_workspace": true})
 	if !isErr || !strings.Contains(raw, "not inside") {
 		t.Fatalf("outside the trust roots: %s (err=%v)", raw, isErr)
+	}
+}
+
+// TestResumeAndForkTrustNeedsTheOperator: resume_session and fork_session
+// apply trust_workspace's gate to the session's working directory before
+// anything is launched.
+func TestResumeAndForkTrustNeedsTheOperator(t *testing.T) {
+	t.Setenv("CLAUDE_AGENTS_MCP_STATE_DIR", t.TempDir())
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("CLAUDE_CONFIG_DIR", dir)
+	t.Setenv("PATH", "") // a launch attempt would fail differently: no claude CLI
+	cwd := t.TempDir()
+	const sid = "c3d4e5f6-1111-2222-3333-444455556666"
+	proj := filepath.Join(dir, "projects", "-some-repo")
+	if err := os.MkdirAll(proj, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	record := `{"type":"user","message":{"role":"user","content":"hi"},"cwd":"` + cwd + `","sessionId":"` + sid + `"}` + "\n"
+	if err := os.WriteFile(filepath.Join(proj, sid+".jsonl"), []byte(record), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	asClient(t, "codex")
+	call := newServer(t)
+
+	for _, tool := range []string{"resume_session", "fork_session"} {
+		t.Setenv("CLAUDE_AGENTS_TRUST_ROOTS", "")
+		raw, isErr := call(tool, map[string]any{"session": sid, "trust_workspace": true})
+		if !isErr || !strings.Contains(raw, "CLAUDE_AGENTS_TRUST_ROOTS") || strings.Contains(raw, "claude CLI") {
+			t.Fatalf("%s without trust roots: %s (err=%v)", tool, raw, isErr)
+		}
+		t.Setenv("CLAUDE_AGENTS_TRUST_ROOTS", t.TempDir())
+		raw, isErr = call(tool, map[string]any{"session": sid, "trust_workspace": true})
+		if !isErr || !strings.Contains(raw, "not inside") || !strings.Contains(raw, cwd) {
+			t.Fatalf("%s outside the trust roots: %s (err=%v)", tool, raw, isErr)
+		}
 	}
 }
